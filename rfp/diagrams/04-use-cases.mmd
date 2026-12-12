@@ -1,0 +1,9 @@
+flowchart LR
+ Owner[Workspace Owner] --> CWS((Create Workspace))
+ Owner --> CT((Create Team))
+ Owner --> CB((Create Board))
+ Member[Team Member] --> VT((View Board))
+ Member --> NT((Create Task))
+ Member --> MT((Move Task))
+ Member --> CM((Comment))
+ Viewer[Viewer - planned] -.-> VT

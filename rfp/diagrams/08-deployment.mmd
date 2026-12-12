@@ -1,0 +1,6 @@
+flowchart TB
+ Client[Browser] -->|HTTPS| Proxy[Reverse Proxy]
+ Proxy --> Web[Next.js :3000]
+ Proxy --> API[Express :4000]
+ API --> DB[(Persistent SQLite Volume)]
+ API --> Uploads[(Private Upload Directory)]

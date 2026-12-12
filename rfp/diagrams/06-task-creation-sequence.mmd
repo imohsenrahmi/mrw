@@ -1,0 +1,19 @@
+sequenceDiagram
+ actor User
+ participant Web as Next.js
+ participant API as Express
+ participant Auth as Auth Middleware
+ participant DB as SQLite
+ User->>Web: Submit task
+ Web->>API: POST /boards/:id/tasks
+ API->>Auth: Verify bearer token
+ Auth-->>API: Authenticated user
+ API->>DB: Verify team membership
+ API->>DB: Verify section belongs to board
+ alt Valid relationship
+  API->>DB: INSERT task
+  DB-->>API: Task row
+  API-->>Web: 201 {data}
+ else Invalid section
+  API-->>Web: 400 INVALID_SECTION
+ end

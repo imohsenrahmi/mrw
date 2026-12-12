@@ -1,0 +1,6 @@
+flowchart LR
+ U[User] --> WEB[Next.js Web App]
+ WEB --> API[Express REST API]
+ API --> DB[(SQLite)]
+ API --> FS[Local File Storage]
+ API -. future .-> MAIL[Email Provider]

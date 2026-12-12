@@ -1,0 +1,15 @@
+flowchart TB
+ subgraph Browser
+  UI[Next.js App Router]
+ end
+ subgraph Server
+  ROUTES[Express Routes]
+  AUTH[JWT Auth Middleware]
+  VALID[Zod Validation]
+  DOMAIN[Access and Domain Rules]
+  REPO[SQLite Data Access]
+ end
+ UI -->|HTTPS / JSON| ROUTES
+ ROUTES --> AUTH --> VALID --> DOMAIN --> REPO
+ REPO --> DB[(SQLite WAL)]
+ DOMAIN --> LOG[Activity Log]

@@ -1,0 +1,12 @@
+import Database from "better-sqlite3";
+import fs from "node:fs";
+import path from "node:path";
+import dotenv from "dotenv";
+dotenv.config({ path: path.resolve(process.cwd(), "../../.env") });
+const raw = process.env.DATABASE_URL || "./database/app.sqlite";
+const dbPath = path.isAbsolute(raw) ? raw : path.resolve(process.cwd(), "../..", raw);
+fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+export const db = new Database(dbPath);
+db.pragma("foreign_keys = ON");
+db.pragma("journal_mode = WAL");
+db.pragma("busy_timeout = 5000");

@@ -1,0 +1,14 @@
+node_modules
+.next
+dist
+.env
+*.db
+*.db-shm
+*.db-wal
+storage/uploads/*
+!storage/uploads/.gitkeep
+coverage
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.tsbuildinfo

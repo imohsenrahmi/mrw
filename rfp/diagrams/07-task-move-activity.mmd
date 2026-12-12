@@ -1,0 +1,8 @@
+flowchart TD
+ A[Receive task move] --> B{User is team member?}
+ B -- No --> X[403 Forbidden]
+ B -- Yes --> C{Destination section belongs to same board?}
+ C -- No --> Y[400 Invalid section]
+ C -- Yes --> D[Update section and position]
+ D --> E[Write activity log]
+ E --> F[Return updated task]
