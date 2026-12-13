@@ -299,3 +299,7 @@ Specify the applicable license before distributing or publishing this project.
 **MR Workspace**
 
 *Organize your teams. Manage your work. Stay in control.*
+
+## UX Review
+
+See `UX-REVIEW.fa.md` for the latest interface audit, workflow improvements, and validation scope.
