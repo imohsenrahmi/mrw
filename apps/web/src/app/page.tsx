@@ -10,7 +10,7 @@ import {
   Users, X, Zap, ListChecks,
 } from "lucide-react";
 
-const API = process.env.NEXT_PUBLIC_API_URL || "http://localhost:4000/api/v1";
+const API = process.env.NEXT_PUBLIC_API_URL || (process.env.NODE_ENV === "production" ? "/api/v1" : "http://localhost:4000/api/v1");
 
 type User = { id: string; name: string; email: string; role?: string; title?: string };
 type Workspace = { id: string; name: string; description?: string; role?: string };

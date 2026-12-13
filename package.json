@@ -15,7 +15,9 @@
     "test": "npm run test -w @tmp/api",
     "db:migrate": "npm run db:migrate -w @tmp/api",
     "db:seed": "npm run db:seed -w @tmp/api",
-    "db:reset-demo": "npm run db:reset-demo -w @tmp/api"
+    "db:reset-demo": "npm run db:reset-demo -w @tmp/api",
+    "start": "node apps/api/dist/migrate.js && node apps/api/dist/seed.js && node server.mjs",
+    "start:server": "node server.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.2",

@@ -223,17 +223,17 @@ The project includes a dedicated deployment guide:
 
 `RENDER-DEPLOY.fa.md`
 
-It covers:
+It covers deployment as **one Render Web Service**. Express serves the REST API under `/api/v1`, while Next.js serves the web interface from the same domain and process.
 
-- Web and API service configuration.
-- Build and start commands.
+The guide includes:
+
+- Single-service build and start commands.
 - Environment variable configuration.
-- SQLite persistent disk setup.
-- Database migrations.
-- Demo account initialization.
+- SQLite Persistent Disk setup on the same Web Service.
+- Database migrations and demo account initialization.
 - Production deployment considerations.
 
-**Important:** SQLite requires persistent storage in production. On Render, configure a Persistent Disk for the API service to prevent database loss when the service restarts or is redeployed.
+**Important:** SQLite requires persistent storage in production. Attach a Persistent Disk to the single Render Web Service at `/var/data` to prevent database loss when the service restarts or is redeployed.
 
 ---
 

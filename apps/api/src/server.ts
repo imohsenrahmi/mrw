@@ -3,27 +3,31 @@ import cors from "cors";
 import helmet from "helmet";
 import rateLimit from "express-rate-limit";
 import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
+import jwt, { type SignOptions } from "jsonwebtoken";
 import { randomUUID, createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { db } from "./db.js";
 import { migrate } from "./schema.js";
 import { allPermissions, permissionNames, rolePermissions } from "./access.js";
-import dotenv from "dotenv";
-dotenv.config({ path: "../../.env" });
 migrate();
 
 const app = express();
-app.use(helmet());
-app.use(cors({ origin: (process.env.CORS_ORIGIN || "http://localhost:3000").split(","), credentials: true }));
-app.use(express.json({ limit: "2mb" }));
+app.use("/api", helmet());
+app.use("/api", cors({ origin: (process.env.CORS_ORIGIN || "http://localhost:3000").split(","), credentials: true }));
+app.use("/api", express.json({ limit: "2mb" }));
 app.use("/api/", rateLimit({ windowMs: 15 * 60 * 1000, limit: 500, standardHeaders: true, legacyHeaders: false }));
 
 type AuthRequest = express.Request & { user?: { id: string; email: string; role: string } };
+function routeParam(value: string | string[] | undefined): string {
+  return Array.isArray(value) ? (value[0] ?? "") : (value ?? "");
+}
 type Scope = { workspaceId?: string; teamId?: string; boardId?: string };
 type TeamScope = { workspaceId: string; teamId: string };
 type BoardScope = TeamScope & { boardId: string };
 const secret = process.env.JWT_SECRET || "development-only-change-this-secret-32chars";
+const tokenSignOptions: SignOptions = {
+  expiresIn: (process.env.ACCESS_TOKEN_EXPIRES_IN || "8h") as NonNullable<SignOptions["expiresIn"]>,
+};
 function auth(req: AuthRequest, res: express.Response, next: express.NextFunction) {
   const header = req.headers.authorization;
   if (!header?.startsWith("Bearer ")) return res.status(401).json({ error: { code: "UNAUTHORIZED", message: "ابتدا وارد حساب شوید." } });
@@ -127,7 +131,7 @@ app.post("/api/v1/auth/register", wrap((req, res) => {
   const id = randomUUID();
   db.prepare("INSERT INTO users(id,name,email,password_hash,role) VALUES(?,?,?,?,?)")
     .run(id, name, email, bcrypt.hashSync(password, 12), "owner");
-  const token = jwt.sign({ id, email, role: "owner" }, secret, { expiresIn: process.env.ACCESS_TOKEN_EXPIRES_IN || "8h" });
+  const token = jwt.sign({ id, email, role: "owner" }, secret, tokenSignOptions);
   res.status(201).json({ data: { token, user: { id, name, email, role: "owner" } } });
 }));
 app.post("/api/v1/auth/login", wrap((req, res) => {
@@ -136,7 +140,7 @@ app.post("/api/v1/auth/login", wrap((req, res) => {
   const user = db.prepare("SELECT id,name,email,password_hash,role FROM users WHERE email=?").get(parsed.data.email) as any;
   if (!user || !bcrypt.compareSync(parsed.data.password, user.password_hash)) return res.status(401).json({ error: { code: "BAD_CREDENTIALS", message: "ایمیل یا رمز عبور اشتباه است." } });
   db.prepare("UPDATE users SET last_seen_at=CURRENT_TIMESTAMP WHERE id=?").run(user.id);
-  const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, secret, { expiresIn: process.env.ACCESS_TOKEN_EXPIRES_IN || "8h" });
+  const token = jwt.sign({ id: user.id, email: user.email, role: user.role }, secret, tokenSignOptions);
   res.json({ data: { token, user: { id: user.id, name: user.name, email: user.email, role: user.role } } });
 }));
 app.get("/api/v1/me", auth, (req: AuthRequest, res) => {
@@ -169,20 +173,20 @@ app.post("/api/v1/workspaces", auth, wrap((req: AuthRequest, res) => {
   res.status(201).json({ data: { id, ...p.data, role: "owner" } });
 }));
 app.get("/api/v1/workspaces/:workspaceId/summary", auth, (req: AuthRequest, res) => {
-  if (!isWorkspaceMember(req.params.workspaceId, req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND" } });
-  if (!can(req.user!.id, "workspace.view", { workspaceId: req.params.workspaceId })) return res.status(403).json({ error: { code: "FORBIDDEN" } });
+  if (!isWorkspaceMember(routeParam(req.params.workspaceId), req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND" } });
+  if (!can(req.user!.id, "workspace.view", { workspaceId: routeParam(req.params.workspaceId) })) return res.status(403).json({ error: { code: "FORBIDDEN" } });
   const row = db.prepare(`SELECT
     (SELECT COUNT(*) FROM teams WHERE workspace_id=?) AS teams,
     (SELECT COUNT(*) FROM boards b JOIN teams t ON t.id=b.team_id WHERE t.workspace_id=?) AS boards,
     (SELECT COUNT(*) FROM tasks x JOIN boards b ON b.id=x.board_id JOIN teams t ON t.id=b.team_id WHERE t.workspace_id=? AND x.archived=0) AS tasks,
     (SELECT COUNT(*) FROM tasks x JOIN sections s ON s.id=x.section_id JOIN boards b ON b.id=x.board_id JOIN teams t ON t.id=b.team_id WHERE t.workspace_id=? AND x.archived=0 AND s.is_done=1) AS completed,
     (SELECT COUNT(*) FROM tasks x JOIN boards b ON b.id=x.board_id JOIN teams t ON t.id=b.team_id WHERE t.workspace_id=? AND x.archived=0 AND x.due_date<date('now') AND x.section_id IN (SELECT id FROM sections WHERE is_done=0)) AS overdue,
-    (SELECT COUNT(*) FROM workspace_members WHERE workspace_id=?) AS members`).get(...Array(6).fill(req.params.workspaceId));
+    (SELECT COUNT(*) FROM workspace_members WHERE workspace_id=?) AS members`).get(...Array(6).fill(routeParam(req.params.workspaceId)));
   res.json({ data: row });
 });
 
 app.get("/api/v1/workspaces/:workspaceId/tasks", auth, (req: AuthRequest, res) => {
-  const workspaceId = req.params.workspaceId;
+  const workspaceId = routeParam(req.params.workspaceId);
   if (!isWorkspaceMember(workspaceId, req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND" } });
   if (!can(req.user!.id, "task.view", { workspaceId })) return res.status(403).json({ error: { code: "FORBIDDEN" } });
   const clauses = ["tm.workspace_id=?", "t.archived=0"];
@@ -205,15 +209,15 @@ app.get("/api/v1/workspaces/:workspaceId/tasks", auth, (req: AuthRequest, res) =
 });
 
 app.get("/api/v1/workspaces/:workspaceId/teams", auth, (req: AuthRequest, res) => {
-  if (!isWorkspaceMember(req.params.workspaceId, req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND", message: "فضای کاری یافت نشد." } });
+  if (!isWorkspaceMember(routeParam(req.params.workspaceId), req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND", message: "فضای کاری یافت نشد." } });
   const rows = db.prepare(`SELECT t.*,pt.name AS parent_name,
     (SELECT COUNT(*) FROM boards b WHERE b.team_id=t.id) AS board_count,
     (SELECT COUNT(*) FROM team_members tm WHERE tm.team_id=t.id) AS member_count
-    FROM teams t LEFT JOIN teams pt ON pt.id=t.parent_team_id WHERE t.workspace_id=? ORDER BY t.name`).all(req.params.workspaceId) as any[];
-  res.json({ data: rows.filter((item) => can(req.user!.id, "team.view", { workspaceId: req.params.workspaceId, teamId: item.id })) });
+    FROM teams t LEFT JOIN teams pt ON pt.id=t.parent_team_id WHERE t.workspace_id=? ORDER BY t.name`).all(routeParam(req.params.workspaceId)) as any[];
+  res.json({ data: rows.filter((item) => can(req.user!.id, "team.view", { workspaceId: routeParam(req.params.workspaceId), teamId: item.id })) });
 });
 app.post("/api/v1/workspaces/:workspaceId/teams", auth, wrap((req: AuthRequest, res) => {
-  const workspaceId = req.params.workspaceId;
+  const workspaceId = routeParam(req.params.workspaceId);
   if (!can(req.user!.id, "team.create", { workspaceId })) return res.status(403).json({ error: { code: "FORBIDDEN", message: "اجازه ایجاد تیم را ندارید." } });
   const p = z.object({ name: z.string().trim().min(2).max(100), description: z.string().max(500).optional(), color: z.string().optional(), parentTeamId: z.string().uuid().nullable().optional() }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION", details: p.error.flatten() } });
@@ -228,28 +232,28 @@ app.post("/api/v1/workspaces/:workspaceId/teams", auth, wrap((req: AuthRequest, 
 }));
 
 app.get("/api/v1/workspaces/:workspaceId/my-permissions", auth, (req: AuthRequest, res) => {
-  if (!isWorkspaceMember(req.params.workspaceId, req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND" } });
-  const teamIds = db.prepare("SELECT id FROM teams WHERE workspace_id=?").all(req.params.workspaceId) as Array<{ id: string }>;
+  if (!isWorkspaceMember(routeParam(req.params.workspaceId), req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND" } });
+  const teamIds = db.prepare("SELECT id FROM teams WHERE workspace_id=?").all(routeParam(req.params.workspaceId)) as Array<{ id: string }>;
   const data = Object.fromEntries(permissionNames.map((permission) => [permission,
-    can(req.user!.id, permission, { workspaceId: req.params.workspaceId }) || teamIds.some((team) => can(req.user!.id, permission, { workspaceId: req.params.workspaceId, teamId: team.id }))
+    can(req.user!.id, permission, { workspaceId: routeParam(req.params.workspaceId) }) || teamIds.some((team) => can(req.user!.id, permission, { workspaceId: routeParam(req.params.workspaceId), teamId: team.id }))
   ]));
   res.json({ data });
 });
 app.get("/api/v1/workspaces/:workspaceId/members", auth, (req: AuthRequest, res) => {
-  if (!isWorkspaceMember(req.params.workspaceId, req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND" } });
-  if (!can(req.user!.id, "workspace.view", { workspaceId: req.params.workspaceId })) return res.status(403).json({ error: { code: "FORBIDDEN" } });
+  if (!isWorkspaceMember(routeParam(req.params.workspaceId), req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND" } });
+  if (!can(req.user!.id, "workspace.view", { workspaceId: routeParam(req.params.workspaceId) })) return res.status(403).json({ error: { code: "FORBIDDEN" } });
   const members = db.prepare(`SELECT u.id,u.name,u.email,u.title,u.avatar_url,wm.role,wm.joined_at
-    FROM workspace_members wm JOIN users u ON u.id=wm.user_id WHERE wm.workspace_id=? ORDER BY CASE wm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,u.name`).all(req.params.workspaceId) as any[];
-  const overrides = db.prepare("SELECT user_id,permission,allowed FROM workspace_member_permissions WHERE workspace_id=?").all(req.params.workspaceId) as any[];
-  const pending = db.prepare("SELECT id,email,role,expires_at,created_at FROM invitations WHERE workspace_id=? AND accepted_at IS NULL AND expires_at>CURRENT_TIMESTAMP ORDER BY created_at DESC").all(req.params.workspaceId);
+    FROM workspace_members wm JOIN users u ON u.id=wm.user_id WHERE wm.workspace_id=? ORDER BY CASE wm.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END,u.name`).all(routeParam(req.params.workspaceId)) as any[];
+  const overrides = db.prepare("SELECT user_id,permission,allowed FROM workspace_member_permissions WHERE workspace_id=?").all(routeParam(req.params.workspaceId)) as any[];
+  const pending = db.prepare("SELECT id,email,role,expires_at,created_at FROM invitations WHERE workspace_id=? AND accepted_at IS NULL AND expires_at>CURRENT_TIMESTAMP ORDER BY created_at DESC").all(routeParam(req.params.workspaceId));
   res.json({ data: { members: members.map((m) => ({
     ...m,
-    permissions: Object.fromEntries(permissionNames.map((permission) => [permission, can(m.id, permission, { workspaceId: req.params.workspaceId })])),
+    permissions: Object.fromEntries(permissionNames.map((permission) => [permission, can(m.id, permission, { workspaceId: routeParam(req.params.workspaceId) })])),
     permissionOverrides: overrides.filter((o) => o.user_id === m.id),
   })), invitations: pending, availablePermissions: permissionNames } });
 });
 app.post("/api/v1/workspaces/:workspaceId/members", auth, wrap((req: AuthRequest, res) => {
-  const workspaceId = req.params.workspaceId;
+  const workspaceId = routeParam(req.params.workspaceId);
   if (!can(req.user!.id, "workspace.manage_members", { workspaceId })) return res.status(403).json({ error: { code: "FORBIDDEN" } });
   const p = z.object({ email: z.string().trim().email(), role: z.enum(["admin", "workspace_admin", "manager", "team_admin", "project_manager", "member", "viewer", "guest"]).default("member") }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION", details: p.error.flatten() } });
@@ -261,37 +265,37 @@ app.post("/api/v1/workspaces/:workspaceId/members", auth, wrap((req: AuthRequest
   res.status(201).json({ data: { ...member, role: p.data.role } });
 }));
 app.patch("/api/v1/workspaces/:workspaceId/members/:userId", auth, wrap((req: AuthRequest, res) => {
-  const workspaceId = req.params.workspaceId;
+  const workspaceId = routeParam(req.params.workspaceId);
   if (!can(req.user!.id, "workspace.manage_members", { workspaceId })) return res.status(403).json({ error: { code: "FORBIDDEN" } });
   const p = z.object({ role: z.enum(["owner", "admin", "workspace_admin", "manager", "team_admin", "project_manager", "member", "viewer", "guest"]).optional(), permissions: z.record(z.boolean()).optional() }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION" } });
-  const target = db.prepare("SELECT role FROM workspace_members WHERE workspace_id=? AND user_id=?").get(workspaceId, req.params.userId) as any;
+  const target = db.prepare("SELECT role FROM workspace_members WHERE workspace_id=? AND user_id=?").get(workspaceId, routeParam(req.params.userId)) as any;
   if (!target) return res.status(404).json({ error: { code: "MEMBER_NOT_FOUND" } });
   if (target.role === "owner" && ((p.data.role && p.data.role !== "owner") || p.data.permissions)) return res.status(400).json({ error: { code: "OWNER_PROTECTED", message: "نقش و مجوزهای مالک فضای کاری از این بخش قابل تغییر نیست." } });
   if (p.data.role === "owner" && workspaceRole(workspaceId, req.user!.id) !== "owner") return res.status(403).json({ error: { code: "OWNER_REQUIRED" } });
-  if (p.data.role) db.prepare("UPDATE workspace_members SET role=? WHERE workspace_id=? AND user_id=?").run(p.data.role, workspaceId, req.params.userId);
+  if (p.data.role) db.prepare("UPDATE workspace_members SET role=? WHERE workspace_id=? AND user_id=?").run(p.data.role, workspaceId, routeParam(req.params.userId));
   if (p.data.permissions) {
     const save = db.prepare(`INSERT INTO workspace_member_permissions(workspace_id,user_id,permission,allowed) VALUES(?,?,?,?) ON CONFLICT(workspace_id,user_id,permission) DO UPDATE SET allowed=excluded.allowed`);
     const remove = db.prepare("DELETE FROM workspace_member_permissions WHERE workspace_id=? AND user_id=? AND permission=?");
     db.transaction(() => Object.entries(p.data.permissions!).forEach(([permission, allowed]) => {
       if (!allPermissions.has(permission)) return;
-      if (allowed === rolePermissions[p.data.role || target.role]?.has(permission)) remove.run(workspaceId, req.params.userId, permission);
-      else save.run(workspaceId, req.params.userId, permission, allowed ? 1 : 0);
+      if (allowed === rolePermissions[p.data.role || target.role]?.has(permission)) remove.run(workspaceId, routeParam(req.params.userId), permission);
+      else save.run(workspaceId, routeParam(req.params.userId), permission, allowed ? 1 : 0);
     }))();
   }
-  log(req.user!.id, "workspace", workspaceId, "member_permissions_updated", { userId: req.params.userId });
+  log(req.user!.id, "workspace", workspaceId, "member_permissions_updated", { userId: routeParam(req.params.userId) });
   res.json({ data: { updated: true } });
 }));
 app.delete("/api/v1/workspaces/:workspaceId/members/:userId", auth, (req: AuthRequest, res) => {
-  if (!can(req.user!.id, "workspace.manage_members", { workspaceId: req.params.workspaceId })) return res.status(403).json({ error: { code: "FORBIDDEN" } });
-  const target = db.prepare("SELECT role FROM workspace_members WHERE workspace_id=? AND user_id=?").get(req.params.workspaceId, req.params.userId) as any;
+  if (!can(req.user!.id, "workspace.manage_members", { workspaceId: routeParam(req.params.workspaceId) })) return res.status(403).json({ error: { code: "FORBIDDEN" } });
+  const target = db.prepare("SELECT role FROM workspace_members WHERE workspace_id=? AND user_id=?").get(routeParam(req.params.workspaceId), routeParam(req.params.userId)) as any;
   if (!target) return res.status(404).json({ error: { code: "MEMBER_NOT_FOUND" } });
   if (target.role === "owner") return res.status(400).json({ error: { code: "OWNER_PROTECTED" } });
-  db.prepare("DELETE FROM workspace_members WHERE workspace_id=? AND user_id=?").run(req.params.workspaceId, req.params.userId);
+  db.prepare("DELETE FROM workspace_members WHERE workspace_id=? AND user_id=?").run(routeParam(req.params.workspaceId), routeParam(req.params.userId));
   res.status(204).end();
 });
 app.post("/api/v1/workspaces/:workspaceId/invitations", auth, wrap((req: AuthRequest, res) => {
-  const workspaceId = req.params.workspaceId;
+  const workspaceId = routeParam(req.params.workspaceId);
   if (!can(req.user!.id, "workspace.manage_members", { workspaceId })) return res.status(403).json({ error: { code: "FORBIDDEN" } });
   const p = z.object({ email: z.string().trim().email(), role: z.enum(["admin", "workspace_admin", "manager", "team_admin", "project_manager", "member", "viewer", "guest"]).default("member") }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION" } });
@@ -317,21 +321,21 @@ app.post("/api/v1/invitations/accept", auth, wrap((req: AuthRequest, res) => {
 }));
 
 app.get("/api/v1/teams/:teamId/boards", auth, (req: AuthRequest, res) => {
-  const scope = teamScope(req.params.teamId);
-  if (!scope || !isTeamMember(req.params.teamId, req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND" } });
+  const scope = teamScope(routeParam(req.params.teamId));
+  if (!scope || !isTeamMember(routeParam(req.params.teamId), req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND" } });
   const rows = db.prepare(`SELECT b.*,pb.name AS parent_name,(SELECT COUNT(*) FROM tasks t WHERE t.board_id=b.id AND t.archived=0) AS task_count
-    FROM boards b LEFT JOIN boards pb ON pb.id=b.parent_board_id WHERE b.team_id=? ORDER BY b.created_at DESC`).all(req.params.teamId) as any[];
+    FROM boards b LEFT JOIN boards pb ON pb.id=b.parent_board_id WHERE b.team_id=? ORDER BY b.created_at DESC`).all(routeParam(req.params.teamId)) as any[];
   res.json({ data: rows.filter((item) => boardAllowed(item.id, req.user!.id, "board.view")) });
 });
 app.post("/api/v1/teams/:teamId/boards", auth, wrap((req: AuthRequest, res) => {
-  const scope = teamScope(req.params.teamId);
+  const scope = teamScope(routeParam(req.params.teamId));
   if (!scope || !can(req.user!.id, "board.create", scope)) return res.status(403).json({ error: { code: "FORBIDDEN" } });
   const p = z.object({ name: z.string().trim().min(2).max(100), description: z.string().max(500).optional(), template: z.enum(["kanban", "list", "simple", "scrum"]).optional(), parentBoardId: z.string().uuid().nullable().optional() }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION", details: p.error.flatten() } });
-  if (p.data.parentBoardId && !db.prepare("SELECT id FROM boards WHERE id=? AND team_id=?").get(p.data.parentBoardId, req.params.teamId)) return res.status(400).json({ error: { code: "INVALID_PARENT" } });
+  if (p.data.parentBoardId && !db.prepare("SELECT id FROM boards WHERE id=? AND team_id=?").get(p.data.parentBoardId, routeParam(req.params.teamId))) return res.status(400).json({ error: { code: "INVALID_PARENT" } });
   const id = randomUUID();
   db.transaction(() => {
-    db.prepare("INSERT INTO boards(id,team_id,name,description,template,parent_board_id) VALUES(?,?,?,?,?,?)").run(id, req.params.teamId, p.data.name, p.data.description || "", p.data.template || "kanban", p.data.parentBoardId || null);
+    db.prepare("INSERT INTO boards(id,team_id,name,description,template,parent_board_id) VALUES(?,?,?,?,?,?)").run(id, routeParam(req.params.teamId), p.data.name, p.data.description || "", p.data.template || "kanban", p.data.parentBoardId || null);
     db.prepare("INSERT INTO board_members(board_id,user_id,role) VALUES(?,?,?)").run(id, req.user!.id, "board_admin");
     ["برای انجام", "در حال انجام", "بازبینی", "انجام‌شده"].forEach((name, index) => db.prepare("INSERT INTO sections(id,board_id,name,position,is_done) VALUES(?,?,?,?,?)").run(randomUUID(), id, name, index, index === 3 ? 1 : 0));
   })();
@@ -340,11 +344,11 @@ app.post("/api/v1/teams/:teamId/boards", auth, wrap((req: AuthRequest, res) => {
 }));
 
 app.get("/api/v1/boards/:boardId", auth, (req: AuthRequest, res) => {
-  if (!boardAllowed(req.params.boardId, req.user!.id, "board.view")) return res.status(404).json({ error: { code: "NOT_FOUND" } });
-  if (!boardAllowed(req.params.boardId, req.user!.id, "task.view")) return res.status(403).json({ error: { code: "FORBIDDEN" } });
-  const board = db.prepare("SELECT b.*,t.name AS team_name,t.workspace_id FROM boards b JOIN teams t ON t.id=b.team_id WHERE b.id=?").get(req.params.boardId);
-  const sections = db.prepare("SELECT * FROM sections WHERE board_id=? ORDER BY position").all(req.params.boardId);
-  const params: unknown[] = [req.params.boardId];
+  if (!boardAllowed(routeParam(req.params.boardId), req.user!.id, "board.view")) return res.status(404).json({ error: { code: "NOT_FOUND" } });
+  if (!boardAllowed(routeParam(req.params.boardId), req.user!.id, "task.view")) return res.status(403).json({ error: { code: "FORBIDDEN" } });
+  const board = db.prepare("SELECT b.*,t.name AS team_name,t.workspace_id FROM boards b JOIN teams t ON t.id=b.team_id WHERE b.id=?").get(routeParam(req.params.boardId));
+  const sections = db.prepare("SELECT * FROM sections WHERE board_id=? ORDER BY position").all(routeParam(req.params.boardId));
+  const params: unknown[] = [routeParam(req.params.boardId)];
   const clauses = ["t.board_id=?", "t.archived=0"];
   const q = String(req.query.q || "").trim();
   const priority = String(req.query.priority || "");
@@ -362,22 +366,22 @@ app.get("/api/v1/boards/:boardId", auth, (req: AuthRequest, res) => {
   if (state === "open") clauses.push("s.is_done=0");
   if (state === "done") clauses.push("s.is_done=1");
   const tasks = db.prepare(`${taskRowQuery(`JOIN sections s ON s.id=t.section_id`)} WHERE ${clauses.join(" AND ")} ORDER BY t.position,t.created_at`).all(...params);
-  const labels = db.prepare("SELECT * FROM labels WHERE board_id=? ORDER BY name").all(req.params.boardId);
+  const labels = db.prepare("SELECT * FROM labels WHERE board_id=? ORDER BY name").all(routeParam(req.params.boardId));
   res.json({ data: { board, sections, tasks, labels } });
 });
 app.post("/api/v1/boards/:boardId/sections", auth, wrap((req: AuthRequest, res) => {
-  const scope = boardScope(req.params.boardId);
-  if (!scope || !boardAllowed(req.params.boardId, req.user!.id, "board.update")) return res.status(403).json({ error: { code: "FORBIDDEN" } });
+  const scope = boardScope(routeParam(req.params.boardId));
+  if (!scope || !boardAllowed(routeParam(req.params.boardId), req.user!.id, "board.update")) return res.status(403).json({ error: { code: "FORBIDDEN" } });
   const p = z.object({ name: z.string().trim().min(1).max(80), color: z.string().optional(), isDone: z.boolean().optional(), wipLimit: z.number().int().positive().nullable().optional() }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION" } });
-  const position = (db.prepare("SELECT COALESCE(MAX(position),-1)+1 p FROM sections WHERE board_id=?").get(req.params.boardId) as any).p;
+  const position = (db.prepare("SELECT COALESCE(MAX(position),-1)+1 p FROM sections WHERE board_id=?").get(routeParam(req.params.boardId)) as any).p;
   const id = randomUUID();
-  db.prepare("INSERT INTO sections(id,board_id,name,color,position,is_done,wip_limit) VALUES(?,?,?,?,?,?,?)").run(id, req.params.boardId, p.data.name, p.data.color || "#8992a6", position, p.data.isDone ? 1 : 0, p.data.wipLimit || null);
+  db.prepare("INSERT INTO sections(id,board_id,name,color,position,is_done,wip_limit) VALUES(?,?,?,?,?,?,?)").run(id, routeParam(req.params.boardId), p.data.name, p.data.color || "#8992a6", position, p.data.isDone ? 1 : 0, p.data.wipLimit || null);
   log(req.user!.id, "section", id, "created", { name: p.data.name });
   res.status(201).json({ data: { id, ...p.data, position } });
 }));
 app.patch("/api/v1/sections/:sectionId", auth, wrap((req: AuthRequest, res) => {
-  const section = db.prepare("SELECT * FROM sections WHERE id=?").get(req.params.sectionId) as any;
+  const section = db.prepare("SELECT * FROM sections WHERE id=?").get(routeParam(req.params.sectionId)) as any;
   if (!section || !boardAllowed(section.board_id, req.user!.id, "board.update")) return res.status(404).json({ error: { code: "NOT_FOUND" } });
   const p = z.object({ name: z.string().trim().min(1).max(80).optional(), color: z.string().optional(), position: z.number().int().optional(), isDone: z.boolean().optional(), wipLimit: z.number().int().positive().nullable().optional() }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION" } });
@@ -393,29 +397,29 @@ app.patch("/api/v1/sections/:sectionId", auth, wrap((req: AuthRequest, res) => {
   res.json({ data: db.prepare("SELECT * FROM sections WHERE id=?").get(section.id) });
 }));
 app.post("/api/v1/boards/:boardId/labels", auth, wrap((req: AuthRequest, res) => {
-  if (!boardAllowed(req.params.boardId, req.user!.id, "board.update")) return res.status(403).json({ error: { code: "FORBIDDEN" } });
+  if (!boardAllowed(routeParam(req.params.boardId), req.user!.id, "board.update")) return res.status(403).json({ error: { code: "FORBIDDEN" } });
   const p = z.object({ name: z.string().trim().min(1).max(40), color: z.string().optional() }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION" } });
   const id = randomUUID();
-  db.prepare("INSERT INTO labels(id,board_id,name,color) VALUES(?,?,?,?)").run(id, req.params.boardId, p.data.name, p.data.color || "#8b7cf6");
+  db.prepare("INSERT INTO labels(id,board_id,name,color) VALUES(?,?,?,?)").run(id, routeParam(req.params.boardId), p.data.name, p.data.color || "#8b7cf6");
   res.status(201).json({ data: { id, ...p.data } });
 }));
 
 app.post("/api/v1/boards/:boardId/tasks", auth, wrap((req: AuthRequest, res) => {
-  const scope = boardScope(req.params.boardId);
-  if (!scope || !boardAllowed(req.params.boardId, req.user!.id, "task.create")) return res.status(403).json({ error: { code: "FORBIDDEN" } });
+  const scope = boardScope(routeParam(req.params.boardId));
+  if (!scope || !boardAllowed(routeParam(req.params.boardId), req.user!.id, "task.create")) return res.status(403).json({ error: { code: "FORBIDDEN" } });
   const p = z.object({ sectionId: z.string().uuid(), title: z.string().trim().min(1).max(200), description: z.string().max(10000).optional(), priority: z.enum(["lowest", "low", "normal", "high", "urgent", "critical"]).optional(), dueDate: z.string().nullable().optional(), startDate: z.string().nullable().optional(), estimatedHours: z.number().nonnegative().optional(), assigneeIds: z.array(z.string().uuid()).optional(), parentTaskId: z.string().uuid().nullable().optional() }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION", details: p.error.flatten() } });
   if (p.data.assigneeIds?.length && !can(req.user!.id, "task.assign", scope)) return res.status(403).json({ error: { code: "FORBIDDEN", message: "اجازه تخصیص وظیفه را ندارید." } });
-  const targetSection = db.prepare("SELECT id,is_done FROM sections WHERE id=? AND board_id=?").get(p.data.sectionId, req.params.boardId) as { id: string; is_done: number } | undefined;
+  const targetSection = db.prepare("SELECT id,is_done FROM sections WHERE id=? AND board_id=?").get(p.data.sectionId, routeParam(req.params.boardId)) as { id: string; is_done: number } | undefined;
   if (!targetSection) return res.status(400).json({ error: { code: "INVALID_SECTION", message: "بخش انتخاب‌شده متعلق به این تابلو نیست." } });
-  if (p.data.parentTaskId && !db.prepare("SELECT id FROM tasks WHERE id=? AND board_id=?").get(p.data.parentTaskId, req.params.boardId)) return res.status(400).json({ error: { code: "INVALID_PARENT" } });
+  if (p.data.parentTaskId && !db.prepare("SELECT id FROM tasks WHERE id=? AND board_id=?").get(p.data.parentTaskId, routeParam(req.params.boardId))) return res.status(400).json({ error: { code: "INVALID_PARENT" } });
   for (const assigneeId of p.data.assigneeIds || []) if (!isWorkspaceMember(scope.workspaceId, assigneeId) && !db.prepare("SELECT 1 FROM team_members WHERE team_id=? AND user_id=?").get(scope.teamId, assigneeId)) return res.status(400).json({ error: { code: "INVALID_ASSIGNEE", message: "یکی از مسئولان انتخاب‌شده عضو این محدوده نیست." } });
   const id = randomUUID();
   const position = (db.prepare("SELECT COALESCE(MAX(position),-1)+1 p FROM tasks WHERE section_id=?").get(p.data.sectionId) as any).p;
   db.transaction(() => {
     db.prepare("INSERT INTO tasks(id,board_id,section_id,title,description,priority,due_date,start_date,estimated_hours,parent_task_id,created_by,position) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
-      .run(id, req.params.boardId, p.data.sectionId, p.data.title, p.data.description || "", p.data.priority || "normal", p.data.dueDate || null, p.data.startDate || null, p.data.estimatedHours ?? null, p.data.parentTaskId || null, req.user!.id, position);
+      .run(id, routeParam(req.params.boardId), p.data.sectionId, p.data.title, p.data.description || "", p.data.priority || "normal", p.data.dueDate || null, p.data.startDate || null, p.data.estimatedHours ?? null, p.data.parentTaskId || null, req.user!.id, position);
     const addAssignee = db.prepare("INSERT OR IGNORE INTO task_assignees(task_id,user_id) VALUES(?,?)");
     (p.data.assigneeIds || []).forEach((uid) => addAssignee.run(id, uid));
     if (targetSection.is_done) db.prepare("UPDATE tasks SET completed_at=CURRENT_TIMESTAMP WHERE id=?").run(id);
@@ -440,18 +444,18 @@ app.get("/api/v1/my/tasks", auth, (req: AuthRequest, res) => {
   res.json({ data: rows.filter((item) => boardAllowed(item.board_id, req.user!.id, "task.view")) });
 });
 app.get("/api/v1/tasks/:taskId", auth, (req: AuthRequest, res) => {
-  const task = taskBoard(req.params.taskId);
+  const task = taskBoard(routeParam(req.params.taskId));
   if (!task || !boardAllowed(task.board_id, req.user!.id, "task.view")) return res.status(404).json({ error: { code: "NOT_FOUND" } });
-  const detail = db.prepare(`${taskRowQuery("JOIN sections s ON s.id=t.section_id")} WHERE t.id=?`).get(req.params.taskId);
-  const comments = db.prepare("SELECT c.*,u.name AS author,u.avatar_url FROM comments c JOIN users u ON u.id=c.user_id WHERE c.task_id=? ORDER BY c.created_at").all(req.params.taskId);
-  const subtasks = db.prepare("SELECT * FROM subtasks WHERE task_id=? ORDER BY position").all(req.params.taskId);
-  const assignees = db.prepare("SELECT u.id,u.name,u.email,u.avatar_url FROM task_assignees a JOIN users u ON u.id=a.user_id WHERE a.task_id=? ORDER BY u.name").all(req.params.taskId);
-  const activities = db.prepare("SELECT a.*,u.name AS actor_name FROM activity_logs a LEFT JOIN users u ON u.id=a.actor_id WHERE a.entity_type='task' AND a.entity_id=? ORDER BY a.created_at DESC LIMIT 25").all(req.params.taskId);
-  const childTasks = db.prepare(`${taskRowQuery("JOIN sections s ON s.id=t.section_id")} WHERE t.parent_task_id=? AND t.archived=0 ORDER BY t.position,t.created_at`).all(req.params.taskId);
+  const detail = db.prepare(`${taskRowQuery("JOIN sections s ON s.id=t.section_id")} WHERE t.id=?`).get(routeParam(req.params.taskId));
+  const comments = db.prepare("SELECT c.*,u.name AS author,u.avatar_url FROM comments c JOIN users u ON u.id=c.user_id WHERE c.task_id=? ORDER BY c.created_at").all(routeParam(req.params.taskId));
+  const subtasks = db.prepare("SELECT * FROM subtasks WHERE task_id=? ORDER BY position").all(routeParam(req.params.taskId));
+  const assignees = db.prepare("SELECT u.id,u.name,u.email,u.avatar_url FROM task_assignees a JOIN users u ON u.id=a.user_id WHERE a.task_id=? ORDER BY u.name").all(routeParam(req.params.taskId));
+  const activities = db.prepare("SELECT a.*,u.name AS actor_name FROM activity_logs a LEFT JOIN users u ON u.id=a.actor_id WHERE a.entity_type='task' AND a.entity_id=? ORDER BY a.created_at DESC LIMIT 25").all(routeParam(req.params.taskId));
+  const childTasks = db.prepare(`${taskRowQuery("JOIN sections s ON s.id=t.section_id")} WHERE t.parent_task_id=? AND t.archived=0 ORDER BY t.position,t.created_at`).all(routeParam(req.params.taskId));
   res.json({ data: { task: detail, comments, subtasks, assignees, activities, childTasks } });
 });
 app.patch("/api/v1/tasks/:taskId", auth, wrap((req: AuthRequest, res) => {
-  const task = taskBoard(req.params.taskId);
+  const task = taskBoard(routeParam(req.params.taskId));
   if (!task || !boardAllowed(task.board_id, req.user!.id, "task.update")) return res.status(404).json({ error: { code: "NOT_FOUND" } });
   const p = z.object({ title: z.string().trim().min(1).max(200).optional(), description: z.string().max(10000).optional(), priority: z.enum(["lowest", "low", "normal", "high", "urgent", "critical"]).optional(), dueDate: z.string().nullable().optional(), startDate: z.string().nullable().optional(), sectionId: z.string().uuid().optional(), position: z.number().int().optional(), archived: z.boolean().optional(), assigneeIds: z.array(z.string().uuid()).optional(), estimatedHours: z.number().nonnegative().nullable().optional(), actualHours: z.number().nonnegative().nullable().optional() }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION", details: p.error.flatten() } });
@@ -494,32 +498,32 @@ app.patch("/api/v1/tasks/:taskId", auth, wrap((req: AuthRequest, res) => {
   res.json({ data: db.prepare(`${taskRowQuery("JOIN sections s ON s.id=t.section_id")} WHERE t.id=?`).get(task.id) });
 }));
 app.delete("/api/v1/tasks/:taskId", auth, (req: AuthRequest, res) => {
-  const task = taskBoard(req.params.taskId);
+  const task = taskBoard(routeParam(req.params.taskId));
   if (!task || !boardAllowed(task.board_id, req.user!.id, "task.archive")) return res.status(404).json({ error: { code: "NOT_FOUND" } });
-  db.prepare("UPDATE tasks SET archived=1,updated_at=CURRENT_TIMESTAMP WHERE id=?").run(req.params.taskId);
-  log(req.user!.id, "task", req.params.taskId, "archived");
+  db.prepare("UPDATE tasks SET archived=1,updated_at=CURRENT_TIMESTAMP WHERE id=?").run(routeParam(req.params.taskId));
+  log(req.user!.id, "task", routeParam(req.params.taskId), "archived");
   res.status(204).end();
 });
 app.post("/api/v1/tasks/:taskId/comments", auth, wrap((req: AuthRequest, res) => {
-  const task = taskBoard(req.params.taskId);
+  const task = taskBoard(routeParam(req.params.taskId));
   if (!task || !boardAllowed(task.board_id, req.user!.id, "task.comment")) return res.status(404).json({ error: { code: "NOT_FOUND" } });
   const p = z.object({ body: z.string().trim().min(1).max(5000) }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION" } });
   const id = randomUUID();
-  db.prepare("INSERT INTO comments(id,task_id,user_id,body) VALUES(?,?,?,?)").run(id, req.params.taskId, req.user!.id, p.data.body);
-  log(req.user!.id, "task", req.params.taskId, "commented", { commentId: id });
-  const assignees = db.prepare("SELECT user_id FROM task_assignees WHERE task_id=? AND user_id<>?").all(req.params.taskId, req.user!.id) as any[];
+  db.prepare("INSERT INTO comments(id,task_id,user_id,body) VALUES(?,?,?,?)").run(id, routeParam(req.params.taskId), req.user!.id, p.data.body);
+  log(req.user!.id, "task", routeParam(req.params.taskId), "commented", { commentId: id });
+  const assignees = db.prepare("SELECT user_id FROM task_assignees WHERE task_id=? AND user_id<>?").all(routeParam(req.params.taskId), req.user!.id) as any[];
   assignees.forEach((row) => notify(row.user_id, "نظر جدید در یک وظیفه", task.title));
   notifyTeam(task.team_id, req.user!.id, "نظر جدید ثبت شد", task.title);
   res.status(201).json({ data: { id, ...p.data } });
 }));
 app.get("/api/v1/tasks/:taskId/comments", auth, (req: AuthRequest, res) => {
-  const task = taskBoard(req.params.taskId);
+  const task = taskBoard(routeParam(req.params.taskId));
   if (!task || !boardAllowed(task.board_id, req.user!.id, "task.view")) return res.status(404).json({ error: { code: "NOT_FOUND" } });
-  res.json({ data: db.prepare("SELECT c.*,u.name AS author,u.avatar_url FROM comments c JOIN users u ON u.id=c.user_id WHERE c.task_id=? ORDER BY c.created_at").all(req.params.taskId) });
+  res.json({ data: db.prepare("SELECT c.*,u.name AS author,u.avatar_url FROM comments c JOIN users u ON u.id=c.user_id WHERE c.task_id=? ORDER BY c.created_at").all(routeParam(req.params.taskId)) });
 });
 app.post("/api/v1/tasks/:taskId/subtasks", auth, wrap((req: AuthRequest, res) => {
-  const task = taskBoard(req.params.taskId);
+  const task = taskBoard(routeParam(req.params.taskId));
   if (!task || !boardAllowed(task.board_id, req.user!.id, "task.update")) return res.status(403).json({ error: { code: "FORBIDDEN" } });
   const p = z.object({ title: z.string().trim().min(1).max(200) }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION" } });
@@ -530,7 +534,7 @@ app.post("/api/v1/tasks/:taskId/subtasks", auth, wrap((req: AuthRequest, res) =>
   res.status(201).json({ data: { id, task_id: task.id, ...p.data, done: 0, position } });
 }));
 app.patch("/api/v1/subtasks/:subtaskId", auth, wrap((req: AuthRequest, res) => {
-  const subtask = db.prepare("SELECT st.*,t.board_id,t.id AS parent_id FROM subtasks st JOIN tasks t ON t.id=st.task_id WHERE st.id=?").get(req.params.subtaskId) as any;
+  const subtask = db.prepare("SELECT st.*,t.board_id,t.id AS parent_id FROM subtasks st JOIN tasks t ON t.id=st.task_id WHERE st.id=?").get(routeParam(req.params.subtaskId)) as any;
   if (!subtask || !boardAllowed(subtask.board_id, req.user!.id, "task.update")) return res.status(404).json({ error: { code: "NOT_FOUND" } });
   const p = z.object({ title: z.string().trim().min(1).max(200).optional(), done: z.boolean().optional(), position: z.number().int().optional() }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION" } });
@@ -540,25 +544,25 @@ app.patch("/api/v1/subtasks/:subtaskId", auth, wrap((req: AuthRequest, res) => {
   res.json({ data: db.prepare("SELECT * FROM subtasks WHERE id=?").get(subtask.id) });
 }));
 app.delete("/api/v1/subtasks/:subtaskId", auth, (req: AuthRequest, res) => {
-  const subtask = db.prepare("SELECT st.id,st.task_id,t.board_id FROM subtasks st JOIN tasks t ON t.id=st.task_id WHERE st.id=?").get(req.params.subtaskId) as any;
+  const subtask = db.prepare("SELECT st.id,st.task_id,t.board_id FROM subtasks st JOIN tasks t ON t.id=st.task_id WHERE st.id=?").get(routeParam(req.params.subtaskId)) as any;
   if (!subtask || !boardAllowed(subtask.board_id, req.user!.id, "task.update")) return res.status(404).json({ error: { code: "NOT_FOUND" } });
   db.prepare("DELETE FROM subtasks WHERE id=?").run(subtask.id);
   res.status(204).end();
 });
 
 app.get("/api/v1/teams/:teamId/members", auth, (req: AuthRequest, res) => {
-  if (!isTeamMember(req.params.teamId, req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND" } });
-  const members = db.prepare("SELECT u.id,u.name,u.email,u.title,tm.role FROM team_members tm JOIN users u ON u.id=tm.user_id WHERE tm.team_id=? ORDER BY u.name").all(req.params.teamId);
+  if (!isTeamMember(routeParam(req.params.teamId), req.user!.id)) return res.status(404).json({ error: { code: "NOT_FOUND" } });
+  const members = db.prepare("SELECT u.id,u.name,u.email,u.title,tm.role FROM team_members tm JOIN users u ON u.id=tm.user_id WHERE tm.team_id=? ORDER BY u.name").all(routeParam(req.params.teamId));
   res.json({ data: members });
 });
 app.post("/api/v1/teams/:teamId/members", auth, wrap((req: AuthRequest, res) => {
-  const scope = teamScope(req.params.teamId);
+  const scope = teamScope(routeParam(req.params.teamId));
   if (!scope || !can(req.user!.id, "team.manage_members", scope)) return res.status(403).json({ error: { code: "FORBIDDEN" } });
   const p = z.object({ email: z.string().trim().email(), role: z.enum(["team_admin", "project_manager", "member", "viewer", "guest"]).default("member") }).safeParse(req.body);
   if (!p.success) return res.status(400).json({ error: { code: "VALIDATION" } });
   const user = db.prepare("SELECT id,name,email,title FROM users WHERE email=?").get(p.data.email) as any;
   if (!user) return res.status(404).json({ error: { code: "USER_NOT_FOUND" } });
-  db.prepare("INSERT INTO team_members(team_id,user_id,role) VALUES(?,?,?) ON CONFLICT(team_id,user_id) DO UPDATE SET role=excluded.role").run(req.params.teamId, user.id, p.data.role);
+  db.prepare("INSERT INTO team_members(team_id,user_id,role) VALUES(?,?,?) ON CONFLICT(team_id,user_id) DO UPDATE SET role=excluded.role").run(routeParam(req.params.teamId), user.id, p.data.role);
   notify(user.id, "به یک تیم اضافه شدید", "دسترسی تیمی شما به‌روزرسانی شد.");
   res.status(201).json({ data: { ...user, role: p.data.role } });
 }));
@@ -580,11 +584,11 @@ app.patch("/api/v1/notifications/read-all", auth, (req: AuthRequest, res) => {
   res.json({ data: { updated: result.changes } });
 });
 app.patch("/api/v1/notifications/:id/read", auth, (req: AuthRequest, res) => {
-  const result = db.prepare("UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?").run(req.params.id, req.user!.id);
+  const result = db.prepare("UPDATE notifications SET read_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?").run(routeParam(req.params.id), req.user!.id);
   res.json({ data: { updated: result.changes } });
 });
 app.delete("/api/v1/notifications/:id", auth, (req: AuthRequest, res) => {
-  db.prepare("DELETE FROM notifications WHERE id=? AND user_id=?").run(req.params.id, req.user!.id);
+  db.prepare("DELETE FROM notifications WHERE id=? AND user_id=?").run(routeParam(req.params.id), req.user!.id);
   res.status(204).end();
 });
 app.get("/api/v1/activity", auth, (req: AuthRequest, res) => {
@@ -641,6 +645,4 @@ app.use((err: any, _req: express.Request, res: express.Response, _next: express.
   const message = err?.message === "INVALID_ASSIGNEE" ? "یکی از مسئولان انتخاب‌شده عضو این محدوده نیست." : "خطای داخلی سرور رخ داد.";
   res.status(500).json({ error: { code: "INTERNAL_ERROR", message } });
 });
-const port = Number(process.env.PORT || 4000);
-const host = process.env.HOST || "0.0.0.0";
-app.listen(port, host, () => console.log(`API listening at http://${host}:${port}`));
+export { app };
